@@ -147,7 +147,7 @@ function processRow_(sheet, rowNumber, row) {
   if (wantX && !xDone) {
     try {
       const url = postToX_(String(row[COL.X_TEXT - 1]), String(row[COL.LINK - 1]).trim(), images);
-      sheet.getRange(rowNumber, COL.X_DONE).setValue(formatNow_() + ' ' + url);
+      writeDone_(sheet, rowNumber, COL.X_DONE, url);
       xDone = true;
     } catch (e) {
       errors.push('X：' + e.message);
@@ -158,7 +158,7 @@ function processRow_(sheet, rowNumber, row) {
   if (wantIg && !igDone) {
     try {
       const url = postToInstagram_(String(row[COL.IG_TEXT - 1]), images);
-      sheet.getRange(rowNumber, COL.IG_DONE).setValue(formatNow_() + ' ' + url);
+      writeDone_(sheet, rowNumber, COL.IG_DONE, url);
       igDone = true;
     } catch (e) {
       errors.push('Instagram：' + e.message);
@@ -176,6 +176,16 @@ function processRow_(sheet, rowNumber, row) {
 function writeStatus_(sheet, rowNumber, message) {
   sheet.getRange(rowNumber, COL.STATUS).setValue(message);
   SpreadsheetApp.flush();
+}
+
+/** 投稿日時と投稿の URL を書き込む（URL の部分はクリックできるリンクにする） */
+function writeDone_(sheet, rowNumber, col, url) {
+  const text = formatNow_() + ' ' + url;
+  const builder = SpreadsheetApp.newRichTextValue().setText(text);
+  if (/^https?:\/\//.test(url)) {
+    builder.setLinkUrl(text.length - url.length, text.length, url);
+  }
+  sheet.getRange(rowNumber, col).setRichTextValue(builder.build());
 }
 
 function formatNow_() {
