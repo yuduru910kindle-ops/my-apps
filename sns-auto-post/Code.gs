@@ -1,0 +1,532 @@
+/**
+ * スプレッドシートから X と Instagram へ予約投稿するスクリプト
+ *
+ * 使い方の詳しい説明は README.md（設定手順書）を見てください。
+ *
+ * ・「投稿予定」シートの 1 行 = 1 つの投稿予約
+ * ・予約日＋予約時刻を過ぎていて、「状態」が空の行だけを投稿します（時刻が空なら 19:00）
+ * ・結果は「状態」「X投稿日時」「Instagram投稿日時」の列に書き込みます
+ * ・APIキーなどの秘密の情報は、シートではなく「スクリプト プロパティ」に保存します
+ */
+
+// ===== 基本設定（通常は変更不要） =====
+const SHEET_NAME = '投稿予定';
+const SETTINGS_SHEET_NAME = '設定';
+const GRAPH_API_VERSION = 'v27.0'; // Instagram（Meta）API のバージョン
+const MAX_IMAGES = 4;
+const X_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // X の画像は 5MB まで
+const IG_MAX_IMAGE_BYTES = 8 * 1024 * 1024; // Instagram の画像は 8MB まで
+const TIME_LIMIT_MS = 4.5 * 60 * 1000; // Apps Script の 6 分制限より前に打ち切る
+const DEFAULT_TIME = '19:00'; // 予約時刻が空のときの時刻（「設定」シートで上書き可）
+const TRIGGER_MINUTES = 30; // 自動チェックの間隔（分）。1, 5, 10, 15, 30 のどれか
+
+// 列の位置（A列 = 1）
+const COL = {
+  DATE: 1,     // A 予約日
+  TIME: 2,     // B 予約時刻
+  TARGET: 3,   // C 投稿先
+  X_TEXT: 4,   // D X用本文
+  IG_TEXT: 5,  // E Instagram用本文
+  LINK: 6,     // F リンクURL（Xのみ）
+  IMAGES: 7,   // G 画像ファイル名
+  STATUS: 8,   // H 状態
+  X_DONE: 9,   // I X投稿日時
+  IG_DONE: 10, // J Instagram投稿日時
+};
+const NUM_COLS = 10;
+
+// ===== メニュー =====
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('SNS自動投稿')
+    .addItem('今すぐ予約をチェックして投稿', 'checkAndPost')
+    .addSeparator()
+    .addItem('自動実行（' + TRIGGER_MINUTES + '分ごと）をオンにする', 'installTrigger')
+    .addItem('自動実行をオフにする', 'removeTrigger')
+    .addSeparator()
+    .addItem('X の接続テスト', 'testX')
+    .addItem('Instagram の接続テスト', 'testInstagram')
+    .addToUi();
+}
+
+// ===== 自動実行（トリガー）の設定 =====
+function installTrigger() {
+  removeTrigger_();
+  ScriptApp.newTrigger('checkAndPost').timeBased().everyMinutes(TRIGGER_MINUTES).create();
+  notify_('自動実行をオンにしました。' + TRIGGER_MINUTES + '分ごとに予約をチェックします。');
+}
+
+function removeTrigger() {
+  const count = removeTrigger_();
+  notify_('自動実行をオフにしました（削除した設定：' + count + '件）。');
+}
+
+function removeTrigger_() {
+  let count = 0;
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'checkAndPost') {
+      ScriptApp.deleteTrigger(t);
+      count++;
+    }
+  });
+  return count;
+}
+
+// ===== メイン処理 =====
+function checkAndPost() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10 * 1000)) {
+    console.log('別の実行が動いているため、今回はスキップしました。');
+    return;
+  }
+  try {
+    const startedAt = Date.now();
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEET_NAME);
+    if (!sheet) throw new Error('「' + SHEET_NAME + '」シートが見つかりません。');
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return;
+
+    const range = sheet.getRange(2, 1, lastRow - 1, NUM_COLS);
+    const rows = range.getValues();
+    const displays = range.getDisplayValues(); // 時刻は表示どおりの文字（例：19:00）で読む
+    const defaultTime = getSetting_('時刻が空のときの時刻') || DEFAULT_TIME;
+    const now = new Date();
+    let processed = 0;
+
+    for (let i = 0; i < rows.length; i++) {
+      if (Date.now() - startedAt > TIME_LIMIT_MS) {
+        console.log('時間切れのため、残りは次回に回します。');
+        break;
+      }
+      const rowNumber = i + 2;
+      const row = rows[i];
+      const status = String(row[COL.STATUS - 1]).trim();
+
+      // 状態が空の行だけ処理する（「投稿済み」「エラー」「見本」などは飛ばす）
+      if (status !== '') continue;
+
+      const isEmptyRow = row.slice(0, COL.IMAGES).every(function (v) {
+        return String(v).trim() === '';
+      });
+      if (isEmptyRow) continue;
+
+      const scheduled = scheduledDate_(row[COL.DATE - 1], displays[i][COL.TIME - 1], defaultTime);
+      if (typeof scheduled === 'string') {
+        writeStatus_(sheet, rowNumber, 'エラー：' + scheduled);
+        continue;
+      }
+      if (scheduled.getTime() > now.getTime()) continue; // まだ予約時刻になっていない
+
+      processRow_(sheet, rowNumber, row);
+      processed++;
+    }
+    console.log('処理した行数：' + processed);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * A列の予約日と B列の予約時刻（「19:00」のような文字）から、予約日時を作る。
+ * 読み取れないときはエラーの説明（文字列）を返す。
+ */
+function scheduledDate_(dateValue, timeText, defaultTime) {
+  if (!(dateValue instanceof Date) || isNaN(dateValue.getTime())) {
+    return 'A列の予約日が日付として読み取れません（例：2026/12/10）';
+  }
+  let t = String(timeText).trim();
+  if (t === '') t = String(defaultTime).trim();
+  const m = t.match(/^(\d{1,2})[:：](\d{2})/);
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
+    return 'B列の予約時刻が読み取れません（例：19:00）';
+  }
+  return new Date(dateValue.getFullYear(), dateValue.getMonth(), dateValue.getDate(),
+    Number(m[1]), Number(m[2]), 0);
+}
+
+/** 1 行分の投稿を行い、結果をシートに書き込む */
+function processRow_(sheet, rowNumber, row) {
+  const target = String(row[COL.TARGET - 1]).trim();
+  const wantX = target === 'X' || target === '両方';
+  const wantIg = target === 'Instagram' || target === '両方';
+  if (!wantX && !wantIg) {
+    writeStatus_(sheet, rowNumber, 'エラー：C列の投稿先は「X」「Instagram」「両方」のどれかにしてください');
+    return;
+  }
+
+  const errors = [];
+  let xDone = String(row[COL.X_DONE - 1]).trim() !== '';
+  let igDone = String(row[COL.IG_DONE - 1]).trim() !== '';
+
+  // 画像ファイルを探す（両方で使うので最初に 1 回だけ）
+  let images = [];
+  try {
+    images = findImages_(String(row[COL.IMAGES - 1]));
+  } catch (e) {
+    writeStatus_(sheet, rowNumber, 'エラー：' + e.message);
+    return;
+  }
+
+  if (wantX && !xDone) {
+    try {
+      const url = postToX_(String(row[COL.X_TEXT - 1]), String(row[COL.LINK - 1]).trim(), images);
+      writeDone_(sheet, rowNumber, COL.X_DONE, url);
+      xDone = true;
+    } catch (e) {
+      errors.push('X：' + e.message);
+    }
+    SpreadsheetApp.flush();
+  }
+
+  if (wantIg && !igDone) {
+    try {
+      const url = postToInstagram_(String(row[COL.IG_TEXT - 1]), images);
+      writeDone_(sheet, rowNumber, COL.IG_DONE, url);
+      igDone = true;
+    } catch (e) {
+      errors.push('Instagram：' + e.message);
+    }
+    SpreadsheetApp.flush();
+  }
+
+  if (errors.length > 0) {
+    writeStatus_(sheet, rowNumber, 'エラー：' + errors.join(' ／ ') + '（直したら、この「状態」セルを空にすると次回もう一度投稿します。投稿日時が入っているSNSには再投稿しません）');
+  } else {
+    writeStatus_(sheet, rowNumber, '投稿済み');
+  }
+}
+
+function writeStatus_(sheet, rowNumber, message) {
+  sheet.getRange(rowNumber, COL.STATUS).setValue(message);
+  SpreadsheetApp.flush();
+}
+
+/** 投稿日時と投稿の URL を書き込む（URL の部分はクリックできるリンクにする） */
+function writeDone_(sheet, rowNumber, col, url) {
+  const text = formatNow_() + ' ' + url;
+  const builder = SpreadsheetApp.newRichTextValue().setText(text);
+  if (/^https?:\/\//.test(url)) {
+    builder.setLinkUrl(text.length - url.length, text.length, url);
+  }
+  sheet.getRange(rowNumber, col).setRichTextValue(builder.build());
+}
+
+function formatNow_() {
+  return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy/MM/dd HH:mm');
+}
+
+// ===== 画像（Googleドライブ） =====
+
+/** G列のファイル名（カンマ・読点・改行区切り）から、ドライブのファイルを探す */
+function findImages_(cellValue) {
+  const names = cellValue
+    .split(/[,、，\n]/)
+    .map(function (s) { return s.trim(); })
+    .filter(function (s) { return s !== ''; });
+  if (names.length === 0) return [];
+  if (names.length > MAX_IMAGES) {
+    throw new Error('画像は' + MAX_IMAGES + '枚までです（今は' + names.length + '枚）');
+  }
+
+  const folderId = getSetting_('画像フォルダID');
+  if (!folderId) throw new Error('「設定」シートに画像フォルダIDが入っていません');
+  const folder = DriveApp.getFolderById(folderId);
+
+  return names.map(function (name) {
+    const it = folder.getFilesByName(name);
+    if (!it.hasNext()) throw new Error('画像フォルダに「' + name + '」が見つかりません');
+    const file = it.next();
+    if (it.hasNext()) throw new Error('画像フォルダに「' + name + '」という名前のファイルが複数あります');
+    return file;
+  });
+}
+
+// ===== X（旧Twitter） =====
+
+/**
+ * X に投稿し、投稿の URL を返す。
+ * 認証方式：OAuth 1.0a（ユーザー認証）。必要なキーはスクリプト プロパティに保存。
+ */
+function postToX_(text, link, images) {
+  let body = text.trim();
+  if (link) body = body ? body + '\n' + link : link;
+  if (!body && images.length === 0) throw new Error('X用本文（D列）が空で、画像もありません');
+
+  const mediaIds = images.map(function (file) { return uploadImageToX_(file); });
+
+  const payload = {};
+  if (body) payload.text = body;
+  if (mediaIds.length > 0) payload.media = { media_ids: mediaIds };
+
+  const url = 'https://api.x.com/2/tweets';
+  const res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(payload),
+    headers: { Authorization: xAuthHeader_('POST', url, {}) },
+    muteHttpExceptions: true,
+  });
+  const json = parseResponse_(res, 'X投稿');
+  if (!json.data || !json.data.id) throw new Error('投稿IDが返ってきませんでした：' + shorten_(res.getContentText()));
+  return 'https://x.com/i/web/status/' + json.data.id;
+}
+
+/** 画像を X にアップロードし、media_id を返す */
+function uploadImageToX_(file) {
+  const blob = file.getBlob();
+  if (blob.getBytes().length > X_MAX_IMAGE_BYTES) {
+    throw new Error('「' + file.getName() + '」が5MBを超えているため X に投稿できません');
+  }
+  const url = 'https://api.x.com/2/media/upload';
+  const res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    payload: { media: blob, media_category: 'tweet_image' }, // multipart/form-data で送られる
+    headers: { Authorization: xAuthHeader_('POST', url, {}) },
+    muteHttpExceptions: true,
+  });
+  const json = parseResponse_(res, 'X画像アップロード（' + file.getName() + '）');
+  const id = (json.data && json.data.id) || json.media_id_string;
+  if (!id) throw new Error('画像IDが返ってきませんでした：' + shorten_(res.getContentText()));
+  return String(id);
+}
+
+/** OAuth 1.0a の Authorization ヘッダーを作る */
+function xAuthHeader_(method, url, queryParams) {
+  const props = PropertiesService.getScriptProperties();
+  const consumerKey = requireProp_(props, 'X_API_KEY');
+  const consumerSecret = requireProp_(props, 'X_API_KEY_SECRET');
+  const token = requireProp_(props, 'X_ACCESS_TOKEN');
+  const tokenSecret = requireProp_(props, 'X_ACCESS_TOKEN_SECRET');
+
+  const oauth = {
+    oauth_consumer_key: consumerKey,
+    oauth_nonce: Utilities.getUuid().replace(/-/g, ''),
+    oauth_signature_method: 'HMAC-SHA1',
+    oauth_timestamp: String(Math.floor(Date.now() / 1000)),
+    oauth_token: token,
+    oauth_version: '1.0',
+  };
+  const all = Object.assign({}, oauth, queryParams || {});
+  const paramString = Object.keys(all).sort().map(function (k) {
+    return pct_(k) + '=' + pct_(all[k]);
+  }).join('&');
+  const baseString = method.toUpperCase() + '&' + pct_(url) + '&' + pct_(paramString);
+  const signingKey = pct_(consumerSecret) + '&' + pct_(tokenSecret);
+  const signature = Utilities.base64Encode(
+    Utilities.computeHmacSignature(Utilities.MacAlgorithm.HMAC_SHA_1, baseString, signingKey)
+  );
+  oauth.oauth_signature = signature;
+  return 'OAuth ' + Object.keys(oauth).sort().map(function (k) {
+    return pct_(k) + '="' + pct_(oauth[k]) + '"';
+  }).join(', ');
+}
+
+/** OAuth 用の URL エンコード（RFC 3986） */
+function pct_(s) {
+  return encodeURIComponent(String(s)).replace(/[!'()*]/g, function (c) {
+    return '%' + c.charCodeAt(0).toString(16).toUpperCase();
+  });
+}
+
+// ===== Instagram =====
+
+/**
+ * Instagram に投稿し、投稿の URL を返す。
+ * 1枚なら通常の画像投稿、2〜4枚ならカルーセル投稿。
+ * Instagram は画像を「誰でも開ける URL」から取りに来るため、
+ * 投稿の間だけ画像を「リンクを知っている全員が閲覧可」にし、終わったら元に戻す。
+ */
+function postToInstagram_(caption, images) {
+  if (images.length === 0) throw new Error('Instagram は画像が必須です（G列に画像ファイル名を入れてください）');
+  images.forEach(function (file) {
+    if (file.getMimeType() !== 'image/jpeg') {
+      throw new Error('「' + file.getName() + '」が JPEG ではありません。Instagram は JPEG 画像のみ対応です');
+    }
+    if (file.getSize() > IG_MAX_IMAGE_BYTES) {
+      throw new Error('「' + file.getName() + '」が8MBを超えています');
+    }
+  });
+
+  const props = PropertiesService.getScriptProperties();
+  const igUserId = requireProp_(props, 'IG_USER_ID');
+  const token = requireProp_(props, 'IG_ACCESS_TOKEN');
+  const base = 'https://graph.facebook.com/' + GRAPH_API_VERSION + '/';
+
+  // 共有設定を一時的に変更（終わったら必ず元に戻す）
+  const originals = images.map(function (file) {
+    return { file: file, access: file.getSharingAccess(), permission: file.getSharingPermission() };
+  });
+  try {
+    images.forEach(function (file) {
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    });
+
+    let creationId;
+    if (images.length === 1) {
+      creationId = igPost_(base + igUserId + '/media', {
+        image_url: imagePublicUrl_(images[0]),
+        caption: caption,
+        access_token: token,
+      }, 'Instagram投稿の準備').id;
+    } else {
+      const childIds = images.map(function (file) {
+        const childId = igPost_(base + igUserId + '/media', {
+          image_url: imagePublicUrl_(file),
+          is_carousel_item: 'true',
+          access_token: token,
+        }, 'Instagram画像の準備（' + file.getName() + '）').id;
+        waitForIgContainer_(base, childId, token);
+        return childId;
+      });
+      creationId = igPost_(base + igUserId + '/media', {
+        media_type: 'CAROUSEL',
+        children: childIds.join(','),
+        caption: caption,
+        access_token: token,
+      }, 'Instagramカルーセル投稿の準備').id;
+    }
+
+    waitForIgContainer_(base, creationId, token);
+    const mediaId = igPost_(base + igUserId + '/media_publish', {
+      creation_id: creationId,
+      access_token: token,
+    }, 'Instagram公開').id;
+
+    // 投稿の URL を取得（取れなくても投稿自体は成功している）
+    try {
+      const res = UrlFetchApp.fetch(base + mediaId + '?fields=permalink&access_token=' + encodeURIComponent(token), { muteHttpExceptions: true });
+      const json = JSON.parse(res.getContentText());
+      if (json.permalink) return json.permalink;
+    } catch (e) {
+      console.log('permalink の取得に失敗：' + e.message);
+    }
+    return '投稿ID ' + mediaId;
+  } finally {
+    originals.forEach(function (o) {
+      try {
+        o.file.setSharing(o.access, o.permission);
+      } catch (e) {
+        console.log('共有設定を元に戻せませんでした（' + o.file.getName() + '）：' + e.message);
+      }
+    });
+  }
+}
+
+/** Instagram 用の画像 URL を作る（形式は「設定」シートで変更可能） */
+function imagePublicUrl_(file) {
+  const template = getSetting_('Instagram用画像URLの形式') || 'https://drive.google.com/uc?export=download&id={id}';
+  return template.replace('{id}', file.getId());
+}
+
+function igPost_(url, params, label) {
+  const res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    payload: params, // application/x-www-form-urlencoded で送られる
+    muteHttpExceptions: true,
+  });
+  const json = parseResponse_(res, label);
+  if (!json.id) throw new Error(label + 'でIDが返ってきませんでした：' + shorten_(res.getContentText()));
+  return json;
+}
+
+/** コンテナ（投稿の下準備）が完了するまで待つ */
+function waitForIgContainer_(base, containerId, token) {
+  for (let i = 0; i < 10; i++) {
+    const res = UrlFetchApp.fetch(
+      base + containerId + '?fields=status_code&access_token=' + encodeURIComponent(token),
+      { muteHttpExceptions: true }
+    );
+    const json = parseResponse_(res, 'Instagramの準備状況の確認');
+    if (json.status_code === 'FINISHED') return;
+    if (json.status_code === 'ERROR' || json.status_code === 'EXPIRED') {
+      throw new Error('Instagram側で画像の準備に失敗しました（状態：' + json.status_code + '）。画像URLの形式や画像の形式を確認してください');
+    }
+    Utilities.sleep(3000);
+  }
+  throw new Error('Instagram側の画像の準備が30秒以内に終わりませんでした');
+}
+
+// ===== 接続テスト =====
+
+/** X のキーが正しいか確認する（自分のアカウント情報を1回読み込みます。少額の料金がかかる場合があります） */
+function testX() {
+  const url = 'https://api.x.com/2/users/me';
+  const res = UrlFetchApp.fetch(url, {
+    method: 'get',
+    headers: { Authorization: xAuthHeader_('GET', url, {}) },
+    muteHttpExceptions: true,
+  });
+  try {
+    const json = parseResponse_(res, 'X接続テスト');
+    notify_('X に接続できました。アカウント：@' + (json.data && json.data.username));
+  } catch (e) {
+    notify_('X に接続できませんでした。\n' + e.message);
+  }
+}
+
+/** Instagram のトークンが正しいか確認する */
+function testInstagram() {
+  const props = PropertiesService.getScriptProperties();
+  try {
+    const igUserId = requireProp_(props, 'IG_USER_ID');
+    const token = requireProp_(props, 'IG_ACCESS_TOKEN');
+    const res = UrlFetchApp.fetch(
+      'https://graph.facebook.com/' + GRAPH_API_VERSION + '/' + igUserId + '?fields=username&access_token=' + encodeURIComponent(token),
+      { muteHttpExceptions: true }
+    );
+    const json = parseResponse_(res, 'Instagram接続テスト');
+    notify_('Instagram に接続できました。アカウント：@' + json.username);
+  } catch (e) {
+    notify_('Instagram に接続できませんでした。\n' + e.message);
+  }
+}
+
+// ===== 共通の小さな関数 =====
+
+function parseResponse_(res, label) {
+  const code = res.getResponseCode();
+  const text = res.getContentText();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch (e) {
+    // JSON でない応答
+  }
+  if (code < 200 || code >= 300 || (json && json.error)) {
+    throw new Error(label + 'に失敗（HTTP ' + code + '）：' + shorten_(text));
+  }
+  if (!json) throw new Error(label + 'の応答を読み取れませんでした：' + shorten_(text));
+  return json;
+}
+
+function shorten_(text) {
+  text = String(text);
+  return text.length > 300 ? text.slice(0, 300) + '…' : text;
+}
+
+function requireProp_(props, key) {
+  const v = props.getProperty(key);
+  if (!v) throw new Error('スクリプト プロパティ「' + key + '」が設定されていません');
+  return v.trim();
+}
+
+/** 「設定」シートの A列の項目名に対応する B列の値を返す */
+function getSetting_(label) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SETTINGS_SHEET_NAME);
+  if (!sheet) return '';
+  const values = sheet.getRange(1, 1, Math.max(sheet.getLastRow(), 1), 2).getDisplayValues();
+  for (let i = 0; i < values.length; i++) {
+    if (String(values[i][0]).trim() === label) return String(values[i][1]).trim();
+  }
+  return '';
+}
+
+/** 画面から実行したときはポップアップ、自動実行のときはログに出す */
+function notify_(message) {
+  try {
+    SpreadsheetApp.getUi().alert(message);
+  } catch (e) {
+    console.log(message);
+  }
+}
