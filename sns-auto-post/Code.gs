@@ -4,7 +4,7 @@
  * 使い方の詳しい説明は README.md（設定手順書）を見てください。
  *
  * ・「投稿予定」シートの 1 行 = 1 つの投稿予約
- * ・予約日時を過ぎていて、「状態」が空の行だけを投稿します
+ * ・予約日＋予約時刻を過ぎていて、「状態」が空の行だけを投稿します（時刻が空なら 19:00）
  * ・結果は「状態」「X投稿日時」「Instagram投稿日時」の列に書き込みます
  * ・APIキーなどの秘密の情報は、シートではなく「スクリプト プロパティ」に保存します
  */
@@ -17,20 +17,23 @@ const MAX_IMAGES = 4;
 const X_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // X の画像は 5MB まで
 const IG_MAX_IMAGE_BYTES = 8 * 1024 * 1024; // Instagram の画像は 8MB まで
 const TIME_LIMIT_MS = 4.5 * 60 * 1000; // Apps Script の 6 分制限より前に打ち切る
+const DEFAULT_TIME = '19:00'; // 予約時刻が空のときの時刻（「設定」シートで上書き可）
+const TRIGGER_MINUTES = 30; // 自動チェックの間隔（分）。1, 5, 10, 15, 30 のどれか
 
 // 列の位置（A列 = 1）
 const COL = {
-  DATE: 1,    // A 予約日時
-  TARGET: 2,  // B 投稿先
-  X_TEXT: 3,  // C X用本文
-  IG_TEXT: 4, // D Instagram用本文
-  LINK: 5,    // E リンクURL（Xのみ）
-  IMAGES: 6,  // F 画像ファイル名
-  STATUS: 7,  // G 状態
-  X_DONE: 8,  // H X投稿日時
-  IG_DONE: 9, // I Instagram投稿日時
+  DATE: 1,     // A 予約日
+  TIME: 2,     // B 予約時刻
+  TARGET: 3,   // C 投稿先
+  X_TEXT: 4,   // D X用本文
+  IG_TEXT: 5,  // E Instagram用本文
+  LINK: 6,     // F リンクURL（Xのみ）
+  IMAGES: 7,   // G 画像ファイル名
+  STATUS: 8,   // H 状態
+  X_DONE: 9,   // I X投稿日時
+  IG_DONE: 10, // J Instagram投稿日時
 };
-const NUM_COLS = 9;
+const NUM_COLS = 10;
 
 // ===== メニュー =====
 function onOpen() {
@@ -38,7 +41,7 @@ function onOpen() {
     .createMenu('SNS自動投稿')
     .addItem('今すぐ予約をチェックして投稿', 'checkAndPost')
     .addSeparator()
-    .addItem('自動実行（1時間ごと）をオンにする', 'installTrigger')
+    .addItem('自動実行（' + TRIGGER_MINUTES + '分ごと）をオンにする', 'installTrigger')
     .addItem('自動実行をオフにする', 'removeTrigger')
     .addSeparator()
     .addItem('X の接続テスト', 'testX')
@@ -49,8 +52,8 @@ function onOpen() {
 // ===== 自動実行（トリガー）の設定 =====
 function installTrigger() {
   removeTrigger_();
-  ScriptApp.newTrigger('checkAndPost').timeBased().everyHours(1).create();
-  notify_('自動実行をオンにしました。1時間ごとに予約をチェックします。');
+  ScriptApp.newTrigger('checkAndPost').timeBased().everyMinutes(TRIGGER_MINUTES).create();
+  notify_('自動実行をオンにしました。' + TRIGGER_MINUTES + '分ごとに予約をチェックします。');
 }
 
 function removeTrigger() {
@@ -84,7 +87,10 @@ function checkAndPost() {
     const lastRow = sheet.getLastRow();
     if (lastRow < 2) return;
 
-    const rows = sheet.getRange(2, 1, lastRow - 1, NUM_COLS).getValues();
+    const range = sheet.getRange(2, 1, lastRow - 1, NUM_COLS);
+    const rows = range.getValues();
+    const displays = range.getDisplayValues(); // 時刻は表示どおりの文字（例：19:00）で読む
+    const defaultTime = getSetting_('時刻が空のときの時刻') || DEFAULT_TIME;
     const now = new Date();
     let processed = 0;
 
@@ -105,12 +111,12 @@ function checkAndPost() {
       });
       if (isEmptyRow) continue;
 
-      const date = row[COL.DATE - 1];
-      if (!(date instanceof Date) || isNaN(date.getTime())) {
-        writeStatus_(sheet, rowNumber, 'エラー：A列の予約日時が日付として読み取れません（例：2026/12/10 19:00）');
+      const scheduled = scheduledDate_(row[COL.DATE - 1], displays[i][COL.TIME - 1], defaultTime);
+      if (typeof scheduled === 'string') {
+        writeStatus_(sheet, rowNumber, 'エラー：' + scheduled);
         continue;
       }
-      if (date.getTime() > now.getTime()) continue; // まだ予約時刻になっていない
+      if (scheduled.getTime() > now.getTime()) continue; // まだ予約時刻になっていない
 
       processRow_(sheet, rowNumber, row);
       processed++;
@@ -121,13 +127,31 @@ function checkAndPost() {
   }
 }
 
+/**
+ * A列の予約日と B列の予約時刻（「19:00」のような文字）から、予約日時を作る。
+ * 読み取れないときはエラーの説明（文字列）を返す。
+ */
+function scheduledDate_(dateValue, timeText, defaultTime) {
+  if (!(dateValue instanceof Date) || isNaN(dateValue.getTime())) {
+    return 'A列の予約日が日付として読み取れません（例：2026/12/10）';
+  }
+  let t = String(timeText).trim();
+  if (t === '') t = String(defaultTime).trim();
+  const m = t.match(/^(\d{1,2})[:：](\d{2})/);
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
+    return 'B列の予約時刻が読み取れません（例：19:00）';
+  }
+  return new Date(dateValue.getFullYear(), dateValue.getMonth(), dateValue.getDate(),
+    Number(m[1]), Number(m[2]), 0);
+}
+
 /** 1 行分の投稿を行い、結果をシートに書き込む */
 function processRow_(sheet, rowNumber, row) {
   const target = String(row[COL.TARGET - 1]).trim();
   const wantX = target === 'X' || target === '両方';
   const wantIg = target === 'Instagram' || target === '両方';
   if (!wantX && !wantIg) {
-    writeStatus_(sheet, rowNumber, 'エラー：B列の投稿先は「X」「Instagram」「両方」のどれかにしてください');
+    writeStatus_(sheet, rowNumber, 'エラー：C列の投稿先は「X」「Instagram」「両方」のどれかにしてください');
     return;
   }
 
@@ -194,7 +218,7 @@ function formatNow_() {
 
 // ===== 画像（Googleドライブ） =====
 
-/** F列のファイル名（カンマ・読点・改行区切り）から、ドライブのファイルを探す */
+/** G列のファイル名（カンマ・読点・改行区切り）から、ドライブのファイルを探す */
 function findImages_(cellValue) {
   const names = cellValue
     .split(/[,、，\n]/)
@@ -227,7 +251,7 @@ function findImages_(cellValue) {
 function postToX_(text, link, images) {
   let body = text.trim();
   if (link) body = body ? body + '\n' + link : link;
-  if (!body && images.length === 0) throw new Error('X用本文（C列）が空で、画像もありません');
+  if (!body && images.length === 0) throw new Error('X用本文（D列）が空で、画像もありません');
 
   const mediaIds = images.map(function (file) { return uploadImageToX_(file); });
 
@@ -314,7 +338,7 @@ function pct_(s) {
  * 投稿の間だけ画像を「リンクを知っている全員が閲覧可」にし、終わったら元に戻す。
  */
 function postToInstagram_(caption, images) {
-  if (images.length === 0) throw new Error('Instagram は画像が必須です（F列に画像ファイル名を入れてください）');
+  if (images.length === 0) throw new Error('Instagram は画像が必須です（G列に画像ファイル名を入れてください）');
   images.forEach(function (file) {
     if (file.getMimeType() !== 'image/jpeg') {
       throw new Error('「' + file.getName() + '」が JPEG ではありません。Instagram は JPEG 画像のみ対応です');
@@ -491,7 +515,7 @@ function requireProp_(props, key) {
 function getSetting_(label) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SETTINGS_SHEET_NAME);
   if (!sheet) return '';
-  const values = sheet.getRange(1, 1, Math.max(sheet.getLastRow(), 1), 2).getValues();
+  const values = sheet.getRange(1, 1, Math.max(sheet.getLastRow(), 1), 2).getDisplayValues();
   for (let i = 0; i < values.length; i++) {
     if (String(values[i][0]).trim() === label) return String(values[i][1]).trim();
   }
