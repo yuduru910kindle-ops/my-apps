@@ -12,7 +12,7 @@
 // ===== 基本設定（通常は変更不要） =====
 const SHEET_NAME = '投稿予定';
 const SETTINGS_SHEET_NAME = '設定';
-const GRAPH_API_VERSION = 'v25.0'; // Instagram（Meta）API のバージョン
+const GRAPH_API_VERSION = 'v27.0'; // Instagram（Meta）API のバージョン
 const MAX_IMAGES = 4;
 const X_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // X の画像は 5MB まで
 const IG_MAX_IMAGE_BYTES = 8 * 1024 * 1024; // Instagram の画像は 8MB まで
