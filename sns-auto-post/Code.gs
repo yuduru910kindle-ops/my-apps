@@ -1,17 +1,19 @@
 /**
  * スプレッドシートから X と Instagram へ予約投稿するスクリプト
  *
- * 使い方の詳しい説明は README.md（設定手順書）を見てください。
+ * 使い方の詳しい説明は note の記事（または README.md の設定手順書）を見てください。
  *
  * ・「投稿予定」シートの 1 行 = 1 つの投稿予約
  * ・予約日＋予約時刻を過ぎていて、「状態」が空の行だけを投稿します（時刻が空なら 19:00）
  * ・結果は「状態」「X投稿日時」「Instagram投稿日時」の列に書き込みます
+ * ・投稿済みの行は、メニューの「投稿済みの行を「投稿済み」シートに移す」で片付けられます
  * ・APIキーなどの秘密の情報は、シートではなく「スクリプト プロパティ」に保存します
  */
 
 // ===== 基本設定（通常は変更不要） =====
 const SHEET_NAME = '投稿予定';
 const SETTINGS_SHEET_NAME = '設定';
+const ARCHIVE_SHEET_NAME = '投稿済み'; // 投稿済みの行の移動先
 const GRAPH_API_VERSION = 'v27.0'; // Instagram（Meta）API のバージョン
 const MAX_IMAGES = 4;
 const X_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // X の画像は 5MB まで
@@ -40,6 +42,7 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('SNS自動投稿')
     .addItem('今すぐ予約をチェックして投稿', 'checkAndPost')
+    .addItem('投稿済みの行を「' + ARCHIVE_SHEET_NAME + '」シートに移す', 'archivePostedRows')
     .addSeparator()
     .addItem('自動実行（' + TRIGGER_MINUTES + '分ごと）をオンにする', 'installTrigger')
     .addItem('自動実行をオフにする', 'removeTrigger')
@@ -214,6 +217,100 @@ function writeDone_(sheet, rowNumber, col, url) {
 
 function formatNow_() {
   return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy/MM/dd HH:mm');
+}
+
+// ===== 投稿済みの行を別シートに移す =====
+
+/**
+ * 「状態」が「投稿済み」の行を「投稿済み」シートの下に移し、「投稿予定」シートから消す。
+ * 「見本」「エラー」の行と、まだ投稿されていない行（状態が空）は動かさない。
+ * 消す分だけ下に空の行を足し、プルダウンなどの設定も付け直すので、行数は減らない。
+ */
+function archivePostedRows() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    ui.alert('「' + SHEET_NAME + '」シートが見つかりません。');
+    return;
+  }
+  const lastRow = sheet.getLastRow();
+  const statuses = lastRow < 2 ? [] : sheet.getRange(2, COL.STATUS, lastRow - 1, 1).getDisplayValues();
+  const rowsToMove = [];
+  statuses.forEach(function (r, i) {
+    if (String(r[0]).trim() === '投稿済み') rowsToMove.push(i + 2);
+  });
+  if (rowsToMove.length === 0) {
+    ui.alert('「投稿済み」の行はありませんでした。');
+    return;
+  }
+
+  const answer = ui.alert(
+    '投稿済みの行を移します',
+    '「投稿済み」の行が ' + rowsToMove.length + ' 行あります。\n' +
+    '「' + ARCHIVE_SHEET_NAME + '」シートに移して、「' + SHEET_NAME + '」シートからは消します。\n' +
+    '（まだ投稿していない行・見本・エラーの行は、そのまま残ります）\n\nよろしいですか？',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (answer !== ui.Button.OK) return;
+
+  // 自動投稿と同時に動かないようにする
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30 * 1000)) {
+    ui.alert('いま自動投稿が動いています。少し待ってから、もう一度押してください。');
+    return;
+  }
+  try {
+    const archive = getOrCreateArchiveSheet_(ss, sheet);
+
+    // 続いている行をまとめて、上から順に「投稿済み」シートの下へコピーする
+    const runs = [];
+    rowsToMove.forEach(function (row) {
+      const last = runs[runs.length - 1];
+      if (last && last.start + last.count === row) last.count++;
+      else runs.push({ start: row, count: 1 });
+    });
+    let destRow = archive.getLastRow() + 1;
+    const needed = destRow + rowsToMove.length - 1;
+    if (needed > archive.getMaxRows()) {
+      archive.insertRowsAfter(archive.getMaxRows(), needed - archive.getMaxRows());
+    }
+    runs.forEach(function (run) {
+      sheet.getRange(run.start, 1, run.count, NUM_COLS)
+        .copyTo(archive.getRange(destRow, 1, run.count, NUM_COLS)); // リンクや書式もそのままコピー
+      destRow += run.count;
+    });
+    SpreadsheetApp.flush();
+
+    // 消す分だけ、先に一番下へ空の行を足して、2行目の書式とプルダウンなどを付け直す
+    // （行数が減らないようにするため。先に足しておくと、全部の行を消してしまう心配もない）
+    const firstNew = sheet.getMaxRows() + 1;
+    sheet.insertRowsAfter(sheet.getMaxRows(), rowsToMove.length);
+    const source = sheet.getRange(2, 1, 1, NUM_COLS);
+    const target = sheet.getRange(firstNew, 1, rowsToMove.length, NUM_COLS);
+    source.copyTo(target, SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+    source.copyTo(target, SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
+
+    // 下の行から消す（上から消すと行番号がずれるため）
+    for (let i = runs.length - 1; i >= 0; i--) {
+      sheet.deleteRows(runs[i].start, runs[i].count);
+    }
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+  ui.alert(rowsToMove.length + ' 行を「' + ARCHIVE_SHEET_NAME + '」シートに移しました。');
+}
+
+/** 「投稿済み」シートを返す。なければ見出し・列幅をそろえて作る */
+function getOrCreateArchiveSheet_(ss, sheet) {
+  let archive = ss.getSheetByName(ARCHIVE_SHEET_NAME);
+  if (archive) return archive;
+  archive = ss.insertSheet(ARCHIVE_SHEET_NAME);
+  sheet.getRange(1, 1, 1, NUM_COLS).copyTo(archive.getRange(1, 1, 1, NUM_COLS));
+  for (let c = 1; c <= NUM_COLS; c++) archive.setColumnWidth(c, sheet.getColumnWidth(c));
+  archive.setFrozenRows(1);
+  return archive;
 }
 
 // ===== 画像（Googleドライブ） =====
