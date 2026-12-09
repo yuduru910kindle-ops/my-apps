@@ -1,11 +1,13 @@
 /**
  * スプレッドシートから X と Instagram へ予約投稿するスクリプト
+ * （YouTube ショートは、別のプログラム「YouTube係」が同じスプシを見て投稿します）
  *
  * 使い方の詳しい説明は note の記事（または README.md の設定手順書）を見てください。
  *
  * ・「投稿予定」シートの 1 行 = 1 つの投稿予約
  * ・予約日＋予約時刻を過ぎていて、「状態」が空の行だけを投稿します（時刻が空なら 19:00）
  * ・結果は「状態」「X投稿日時」「Instagram投稿日時」の列に書き込みます
+ * ・G列に動画（.mp4 / .mov）を 1 つ入れると、Instagram にはリールとして投稿します
  * ・投稿済みの行は、メニューの「投稿済みの行を「投稿済み」シートに移す」で片付けられます
  * ・APIキーなどの秘密の情報は、シートではなく「スクリプト プロパティ」に保存します
  */
@@ -18,6 +20,7 @@ const GRAPH_API_VERSION = 'v27.0'; // Instagram（Meta）API のバージョン
 const MAX_IMAGES = 4;
 const X_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // X の画像は 5MB まで
 const IG_MAX_IMAGE_BYTES = 8 * 1024 * 1024; // Instagram の画像は 8MB まで
+const IG_MAX_VIDEO_BYTES = 300 * 1024 * 1024; // Instagram のリールは 300MB まで
 const TIME_LIMIT_MS = 4.5 * 60 * 1000; // Apps Script の 6 分制限より前に打ち切る
 const DEFAULT_TIME = '19:00'; // 予約時刻が空のときの時刻（「設定」シートで上書き可）
 const TRIGGER_MINUTES = 30; // 自動チェックの間隔（分）。1, 5, 10, 15, 30 のどれか
@@ -34,8 +37,25 @@ const COL = {
   STATUS: 8,   // H 状態
   X_DONE: 9,   // I X投稿日時
   IG_DONE: 10, // J Instagram投稿日時
+  // ここから右は YouTube 用（YouTube係のプログラムが使う）
+  YT_TITLE: 11,  // K YouTubeタイトル
+  YT_DESC: 12,   // L YouTube説明文
+  YT_AI: 13,     // M 本物そっくりのAI動画（はい／空）
+  YT_STATUS: 14, // N YouTubeの状態
+  YT_DONE: 15,   // O YouTube投稿日時
 };
-const NUM_COLS = 10;
+const NUM_COLS = 15;
+
+// C列の投稿先と、それぞれが投稿する SNS
+const TARGETS = {
+  'X': { x: true, ig: false, yt: false },
+  'Instagram': { x: false, ig: true, yt: false },
+  '両方': { x: true, ig: true, yt: false },
+  'Instagram＋YouTube': { x: false, ig: true, yt: true },
+  'YouTube': { x: false, ig: false, yt: true },
+  '全部': { x: true, ig: true, yt: true },
+};
+const YOUTUBE_ONLY_STATUS = 'YouTubeのみ'; // YouTube だけの行で、H列に書く言葉
 
 // ===== メニュー =====
 function onOpen() {
@@ -150,11 +170,16 @@ function scheduledDate_(dateValue, timeText, defaultTime) {
 
 /** 1 行分の投稿を行い、結果をシートに書き込む */
 function processRow_(sheet, rowNumber, row) {
-  const target = String(row[COL.TARGET - 1]).trim();
-  const wantX = target === 'X' || target === '両方';
-  const wantIg = target === 'Instagram' || target === '両方';
+  const target = TARGETS[String(row[COL.TARGET - 1]).trim()];
+  if (!target) {
+    writeStatus_(sheet, rowNumber, 'エラー：C列の投稿先は「' + Object.keys(TARGETS).join('」「') + '」のどれかにしてください');
+    return;
+  }
+  const wantX = target.x;
+  const wantIg = target.ig;
   if (!wantX && !wantIg) {
-    writeStatus_(sheet, rowNumber, 'エラー：C列の投稿先は「X」「Instagram」「両方」のどれかにしてください');
+    // YouTube だけの行。投稿は YouTube係が行い、結果は N列・O列に書かれる
+    writeStatus_(sheet, rowNumber, YOUTUBE_ONLY_STATUS);
     return;
   }
 
@@ -162,10 +187,13 @@ function processRow_(sheet, rowNumber, row) {
   let xDone = String(row[COL.X_DONE - 1]).trim() !== '';
   let igDone = String(row[COL.IG_DONE - 1]).trim() !== '';
 
-  // 画像ファイルを探す（両方で使うので最初に 1 回だけ）
+  // 画像（または動画）ファイルを探す（両方で使うので最初に 1 回だけ）
   let images = [];
   try {
     images = findImages_(String(row[COL.IMAGES - 1]));
+    if (wantX && !xDone && isVideo_(images)) {
+      throw new Error('X への動画の投稿には、まだ対応していません（C列を「Instagram」か「Instagram＋YouTube」にしてください）');
+    }
   } catch (e) {
     writeStatus_(sheet, rowNumber, 'エラー：' + e.message);
     return;
@@ -222,8 +250,10 @@ function formatNow_() {
 // ===== 投稿済みの行を別シートに移す =====
 
 /**
- * 「状態」が「投稿済み」の行を「投稿済み」シートの下に移し、「投稿予定」シートから消す。
- * 「見本」「エラー」の行と、まだ投稿されていない行（状態が空）は動かさない。
+ * 投稿が全部終わった行を「投稿済み」シートの下に移し、「投稿予定」シートから消す。
+ * 「全部終わった」＝ H列が「投稿済み」（YouTube だけの行は「YouTubeのみ」）で、
+ * YouTube にも出す行は N列（YouTubeの状態）も「投稿済み」で始まっている行。
+ * 「見本」「エラー」の行と、まだ投稿されていない行は動かさない。
  * 消す分だけ下に空の行を足し、プルダウンなどの設定も付け直すので、行数は減らない。
  */
 function archivePostedRows() {
@@ -235,10 +265,10 @@ function archivePostedRows() {
     return;
   }
   const lastRow = sheet.getLastRow();
-  const statuses = lastRow < 2 ? [] : sheet.getRange(2, COL.STATUS, lastRow - 1, 1).getDisplayValues();
+  const values = lastRow < 2 ? [] : sheet.getRange(2, 1, lastRow - 1, NUM_COLS).getDisplayValues();
   const rowsToMove = [];
-  statuses.forEach(function (r, i) {
-    if (String(r[0]).trim() === '投稿済み') rowsToMove.push(i + 2);
+  values.forEach(function (r, i) {
+    if (isAllPosted_(r)) rowsToMove.push(i + 2);
   });
   if (rowsToMove.length === 0) {
     ui.alert('「投稿済み」の行はありませんでした。');
@@ -302,10 +332,28 @@ function archivePostedRows() {
   ui.alert(rowsToMove.length + ' 行を「' + ARCHIVE_SHEET_NAME + '」シートに移しました。');
 }
 
+/** 1 行分（表示どおりの文字）を見て、投稿が全部終わっているかを返す */
+function isAllPosted_(r) {
+  const target = TARGETS[String(r[COL.TARGET - 1]).trim()];
+  if (!target) return false;
+  const status = String(r[COL.STATUS - 1]).trim();
+  const xIgDone = (target.x || target.ig) ? status === '投稿済み' : status === YOUTUBE_ONLY_STATUS;
+  const ytDone = !target.yt || String(r[COL.YT_STATUS - 1]).trim().indexOf('投稿済み') === 0;
+  return xIgDone && ytDone;
+}
+
 /** 「投稿済み」シートを返す。なければ見出し・列幅をそろえて作る */
 function getOrCreateArchiveSheet_(ss, sheet) {
   let archive = ss.getSheetByName(ARCHIVE_SHEET_NAME);
-  if (archive) return archive;
+  if (archive) {
+    // YouTube の列を足す前に作った「投稿済み」シートなら、見出しを足す
+    if (archive.getRange(1, COL.YT_TITLE).isBlank()) {
+      const n = NUM_COLS - COL.YT_TITLE + 1;
+      sheet.getRange(1, COL.YT_TITLE, 1, n).copyTo(archive.getRange(1, COL.YT_TITLE, 1, n));
+      for (let c = COL.YT_TITLE; c <= NUM_COLS; c++) archive.setColumnWidth(c, sheet.getColumnWidth(c));
+    }
+    return archive;
+  }
   archive = ss.insertSheet(ARCHIVE_SHEET_NAME);
   sheet.getRange(1, 1, 1, NUM_COLS).copyTo(archive.getRange(1, 1, 1, NUM_COLS));
   for (let c = 1; c <= NUM_COLS; c++) archive.setColumnWidth(c, sheet.getColumnWidth(c));
@@ -325,6 +373,10 @@ function findImages_(cellValue) {
   if (names.length > MAX_IMAGES) {
     throw new Error('画像は' + MAX_IMAGES + '枚までです（今は' + names.length + '枚）');
   }
+  const videoCount = names.filter(function (n) { return /\.(mp4|mov)$/i.test(n); }).length;
+  if (videoCount > 0 && names.length > 1) {
+    throw new Error('動画は 1 つだけにしてください（画像と動画を一緒に入れることはできません）');
+  }
 
   const folderId = getSetting_('画像フォルダID');
   if (!folderId) throw new Error('「設定」シートに画像フォルダIDが入っていません');
@@ -337,6 +389,11 @@ function findImages_(cellValue) {
     if (it.hasNext()) throw new Error('画像フォルダに「' + name + '」という名前のファイルが複数あります');
     return file;
   });
+}
+
+/** 見つけたファイルが動画（1 つだけ）かどうか */
+function isVideo_(files) {
+  return files.length === 1 && /^video\//.test(files[0].getMimeType());
 }
 
 // ===== X（旧Twitter） =====
@@ -435,8 +492,17 @@ function pct_(s) {
  * 投稿の間だけ画像を「リンクを知っている全員が閲覧可」にし、終わったら元に戻す。
  */
 function postToInstagram_(caption, images) {
-  if (images.length === 0) throw new Error('Instagram は画像が必須です（G列に画像ファイル名を入れてください）');
-  images.forEach(function (file) {
+  if (images.length === 0) throw new Error('Instagram は画像か動画が必須です（G列にファイル名を入れてください）');
+  const video = isVideo_(images);
+  if (video) {
+    const file = images[0];
+    if (!/^video\/(mp4|quicktime)$/.test(file.getMimeType())) {
+      throw new Error('「' + file.getName() + '」が MP4 / MOV ではありません。Instagram のリールは MP4 か MOV です');
+    }
+    if (file.getSize() > IG_MAX_VIDEO_BYTES) {
+      throw new Error('「' + file.getName() + '」が300MBを超えています');
+    }
+  } else images.forEach(function (file) {
     if (file.getMimeType() !== 'image/jpeg') {
       throw new Error('「' + file.getName() + '」が JPEG ではありません。Instagram は JPEG 画像のみ対応です');
     }
@@ -460,7 +526,16 @@ function postToInstagram_(caption, images) {
     });
 
     let creationId;
-    if (images.length === 1) {
+    if (video) {
+      // リール（Instagram が動画を取りに来て、準備が終わるまで少し時間がかかる）
+      creationId = igPost_(base + igUserId + '/media', {
+        media_type: 'REELS',
+        video_url: videoPublicUrl_(images[0]),
+        caption: caption,
+        share_to_feed: 'true',
+        access_token: token,
+      }, 'Instagramリールの準備').id;
+    } else if (images.length === 1) {
       creationId = igPost_(base + igUserId + '/media', {
         image_url: imagePublicUrl_(images[0]),
         caption: caption,
@@ -484,7 +559,7 @@ function postToInstagram_(caption, images) {
       }, 'Instagramカルーセル投稿の準備').id;
     }
 
-    waitForIgContainer_(base, creationId, token);
+    waitForIgContainer_(base, creationId, token, video);
     const mediaId = igPost_(base + igUserId + '/media_publish', {
       creation_id: creationId,
       access_token: token,
@@ -516,6 +591,12 @@ function imagePublicUrl_(file) {
   return template.replace('{id}', file.getId());
 }
 
+/** Instagram 用の動画 URL を作る（形式は「設定」シートで変更可能） */
+function videoPublicUrl_(file) {
+  const template = getSetting_('Instagram用動画URLの形式') || 'https://drive.google.com/uc?export=download&id={id}';
+  return template.replace('{id}', file.getId());
+}
+
 function igPost_(url, params, label) {
   const res = UrlFetchApp.fetch(url, {
     method: 'post',
@@ -527,9 +608,12 @@ function igPost_(url, params, label) {
   return json;
 }
 
-/** コンテナ（投稿の下準備）が完了するまで待つ */
-function waitForIgContainer_(base, containerId, token) {
-  for (let i = 0; i < 10; i++) {
+/** コンテナ（投稿の下準備）が完了するまで待つ（動画は最大 3 分ほど待つ） */
+function waitForIgContainer_(base, containerId, token, isVideo) {
+  const tries = isVideo ? 36 : 10;
+  const waitMs = isVideo ? 5000 : 3000;
+  const what = isVideo ? '動画' : '画像';
+  for (let i = 0; i < tries; i++) {
     const res = UrlFetchApp.fetch(
       base + containerId + '?fields=status_code&access_token=' + encodeURIComponent(token),
       { muteHttpExceptions: true }
@@ -537,11 +621,11 @@ function waitForIgContainer_(base, containerId, token) {
     const json = parseResponse_(res, 'Instagramの準備状況の確認');
     if (json.status_code === 'FINISHED') return;
     if (json.status_code === 'ERROR' || json.status_code === 'EXPIRED') {
-      throw new Error('Instagram側で画像の準備に失敗しました（状態：' + json.status_code + '）。画像URLの形式や画像の形式を確認してください');
+      throw new Error('Instagram側で' + what + 'の準備に失敗しました（状態：' + json.status_code + '）。' + what + 'のURLの形式や、ファイルの形式を確認してください');
     }
-    Utilities.sleep(3000);
+    Utilities.sleep(waitMs);
   }
-  throw new Error('Instagram側の画像の準備が30秒以内に終わりませんでした');
+  throw new Error('Instagram側の' + what + 'の準備が' + Math.round(tries * waitMs / 1000) + '秒以内に終わりませんでした');
 }
 
 // ===== 接続テスト =====
