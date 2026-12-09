@@ -1,5 +1,6 @@
 /**
  * スプレッドシートから X と Instagram へ予約投稿するスクリプト
+ * 【版】2026-12-09版（動画・リール対応、YouTube係と連携）
  * （YouTube ショートは、別のプログラム「YouTube係」が同じスプシを見て投稿します）
  *
  * 使い方の詳しい説明は note の記事（または README.md の設定手順書）を見てください。
@@ -13,6 +14,7 @@
  */
 
 // ===== 基本設定（通常は変更不要） =====
+const VERSION = '2026-12-09版（動画・リール対応、YouTube係と連携）'; // プログラムの版
 const SHEET_NAME = '投稿予定';
 const SETTINGS_SHEET_NAME = '設定';
 const ARCHIVE_SHEET_NAME = '投稿済み'; // 投稿済みの行の移動先
@@ -69,7 +71,14 @@ function onOpen() {
     .addSeparator()
     .addItem('X の接続テスト', 'testX')
     .addItem('Instagram の接続テスト', 'testInstagram')
+    .addSeparator()
+    .addItem('このプログラムの版を確認', 'showVersion')
     .addToUi();
+}
+
+/** いま入っているプログラムの版を表示する（貼りかえたかどうかの確認用） */
+function showVersion() {
+  notify_('このプログラムの版：' + VERSION);
 }
 
 // ===== 自動実行（トリガー）の設定 =====

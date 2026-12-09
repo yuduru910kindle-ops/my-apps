@@ -1,5 +1,6 @@
 /**
  * YouTube係：スプレッドシートの予約を見て、YouTube ショートに投稿するプログラム
+ * 【版】2026-12-09版（最初の版）
  *
  * 「SNS自動投稿」のスプシとは別に、YouTube のチャンネルを持っている Google アカウントで作ります。
  * （スプシと YouTube が別のアカウントでも使えるようにするため）
@@ -22,6 +23,7 @@
 const SPREADSHEET_URL = 'ここにスプシのURLを貼る';
 
 // ===== 基本設定（通常は変更不要） =====
+const VERSION = '2026-12-09版（最初の版）'; // プログラムの版
 const SHEET_NAME = '投稿予定';
 const SETTINGS_SHEET_NAME = '設定';
 const TIME_LIMIT_MS = 4.5 * 60 * 1000; // Apps Script の 6 分制限より前に打ち切る
@@ -70,6 +72,7 @@ function removeTrigger_() {
 // ===== 接続テスト =====
 /** YouTube とスプシに接続できるか確認する（投稿はしません） */
 function testYouTube() {
+  console.log('YouTube係の版：' + VERSION);
   const ss = openSpreadsheet_();
   checkTimeZone_(ss);
   const res = YouTube.Channels.list('snippet', { mine: true });
