@@ -1,6 +1,6 @@
 /**
  * YouTube係：スプレッドシートの予約を見て、YouTube ショートに投稿するプログラム
- * 【版】2026-12-09版（最初の版）
+ * 【版】2026-12-09版その2（大きすぎる動画のエラーをわかりやすく）
  *
  * 「SNS自動投稿」のスプシとは別に、YouTube のチャンネルを持っている Google アカウントで作ります。
  * （スプシと YouTube が別のアカウントでも使えるようにするため）
@@ -8,6 +8,8 @@
  * ・「投稿予定」シートの C列が「YouTube」「Instagram＋YouTube」「全部」の行を投稿します
  * ・予約日＋予約時刻を過ぎていて、N列（YouTubeの状態）が空の行だけを投稿します
  * ・G列の動画（.mp4 / .mov 1 つ）を、K列のタイトル・L列の説明文で投稿します
+ * ・ショート専用です（縦長か正方形で、3分以内の小さめの動画）。
+ *   大きい動画（例：横長で約114MB）は Apps Script が読み込めないので、YouTube Studio から予約してください
  * ・M列に「はい」と書いた行は、「本物そっくりの AI 動画」として YouTube に伝えます
  * ・結果は N列（YouTubeの状態）と O列（YouTube投稿日時）に書き込みます
  *
@@ -23,7 +25,7 @@
 const SPREADSHEET_URL = 'ここにスプシのURLを貼る';
 
 // ===== 基本設定（通常は変更不要） =====
-const VERSION = '2026-12-09版（最初の版）'; // プログラムの版
+const VERSION = '2026-12-09版その2（大きすぎる動画のエラーをわかりやすく）'; // プログラムの版
 const SHEET_NAME = '投稿予定';
 const SETTINGS_SHEET_NAME = '設定';
 const TIME_LIMIT_MS = 4.5 * 60 * 1000; // Apps Script の 6 分制限より前に打ち切る
@@ -155,7 +157,7 @@ function processRow_(ss, sheet, row, display) {
         containsSyntheticMedia: isAi,
       },
     };
-    const video = YouTube.Videos.insert(resource, 'snippet,status', file.getBlob());
+    const video = YouTube.Videos.insert(resource, 'snippet,status', videoBlob_(file));
     if (!video || !video.id) throw new Error('YouTube から動画IDが返ってきませんでした');
 
     const url = 'https://www.youtube.com/shorts/' + video.id;
@@ -181,6 +183,24 @@ function checkText_(title, description) {
   }
   if (Utilities.newBlob(description).getBytes().length > 5000) {
     throw new Error('YouTube 説明文が長すぎます（日本語ならだいたい1600文字まで）');
+  }
+}
+
+/**
+ * 動画の中身を読み込む。
+ * 大きすぎて Apps Script が読み込めないときは、わかりやすい言葉に直して知らせる
+ */
+function videoBlob_(file) {
+  try {
+    return file.getBlob();
+  } catch (e) {
+    if (/上限|limit|large|exceed|maximum/i.test(String(e.message))) {
+      const mb = Math.round(file.getSize() / 1024 / 1024 * 10) / 10;
+      throw new Error('動画「' + file.getName() + '」（約' + mb + 'MB）が大きすぎて、YouTube係では読み込めません。' +
+        'YouTube係はショート専用です（縦長か正方形で3分以内の、小さめの動画）。' +
+        '大きい動画は YouTube Studio から予約投稿してください。ショートにしたい場合は、画質を下げて書き出し直すと小さくなります');
+    }
+    throw e;
   }
 }
 
