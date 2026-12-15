@@ -1,6 +1,6 @@
 /**
  * スプレッドシートから X と Instagram へ予約投稿するスクリプト
- * 【版】2026-12-09版（動画・リール対応、YouTube係と連携）
+ * 【版】2026-12-15版（動画・リール対応、YouTube係と連携、予約日の並べかえ）
  * （YouTube ショートは、別のプログラム「YouTube係」が同じスプシを見て投稿します）
  *
  * 使い方の詳しい説明は note の記事（または README.md の設定手順書）を見てください。
@@ -10,11 +10,12 @@
  * ・結果は「状態」「X投稿日時」「Instagram投稿日時」の列に書き込みます
  * ・G列に動画（.mp4 / .mov）を 1 つ入れると、Instagram にはリールとして投稿します
  * ・投稿済みの行は、メニューの「投稿済みの行を「投稿済み」シートに移す」で片付けられます
+ * ・メニューの「予約日の順に並べかえる」で、行を予約日の古い順に並べかえられます
  * ・APIキーなどの秘密の情報は、シートではなく「スクリプト プロパティ」に保存します
  */
 
 // ===== 基本設定（通常は変更不要） =====
-const VERSION = '2026-12-09版（動画・リール対応、YouTube係と連携）'; // プログラムの版
+const VERSION = '2026-12-15版（動画・リール対応、YouTube係と連携、予約日の並べかえ）'; // プログラムの版
 const SHEET_NAME = '投稿予定';
 const SETTINGS_SHEET_NAME = '設定';
 const ARCHIVE_SHEET_NAME = '投稿済み'; // 投稿済みの行の移動先
@@ -65,6 +66,7 @@ function onOpen() {
     .createMenu('SNS自動投稿')
     .addItem('今すぐ予約をチェックして投稿', 'checkAndPost')
     .addItem('投稿済みの行を「' + ARCHIVE_SHEET_NAME + '」シートに移す', 'archivePostedRows')
+    .addItem('予約日の順に並べかえる', 'sortByDate')
     .addSeparator()
     .addItem('自動実行（' + TRIGGER_MINUTES + '分ごと）をオンにする', 'installTrigger')
     .addItem('自動実行をオフにする', 'removeTrigger')
@@ -79,6 +81,98 @@ function onOpen() {
 /** いま入っているプログラムの版を表示する（貼りかえたかどうかの確認用） */
 function showVersion() {
   notify_('このプログラムの版：' + VERSION);
+}
+
+// ===== 予約日の順に並べかえる =====
+/**
+ * 「投稿予定」シートの行を、予約日＋予約時刻の古い順（上が古い）に並べかえる。
+ * メニューから押したときだけ動く（自動では動かない）。
+ * ・「見本」の行はいちばん上、予約日が空や読み取れない行はその下、まったく空の行はいちばん下
+ * ・予約日時が同じ行は、今の順番のまま
+ * ・投稿日時のリンクやプルダウン、右のほうに自分で足した列も、行といっしょに動く
+ * ・自動投稿が動いているあいだは並べかえない（書き込む行がずれないように）
+ */
+function sortByDate() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    ui.alert('「' + SHEET_NAME + '」シートが見つかりません。');
+    return;
+  }
+
+  // 自動投稿と同時に動かないようにする
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30 * 1000)) {
+    ui.alert('いま自動投稿が動いています。少し待ってから、もう一度押してください。');
+    return;
+  }
+  let message = '';
+  let keyColumn = 0;       // 作業用の列（並べかえが終わったら空に戻す）
+  let addedColumn = false; // 作業用の列を新しく足したかどうか（足したら最後に消す）
+  try {
+    message = sortRowsByDate_(sheet, function (column, added) {
+      keyColumn = column;
+      addedColumn = added;
+    });
+  } finally {
+    // 作業用の列を片付ける（とちゅうでエラーになっても、必ず片付ける）
+    if (keyColumn > 0) {
+      if (addedColumn) {
+        sheet.deleteColumn(keyColumn);
+      } else {
+        sheet.getRange(1, keyColumn, sheet.getMaxRows(), 1).clearContent();
+      }
+    }
+    SpreadsheetApp.flush();
+    lock.releaseLock();
+  }
+  ui.alert(message);
+}
+
+/** 並べかえの中身。終わったら、画面に出すメッセージを返す */
+function sortRowsByDate_(sheet, useKeyColumn) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 3) return '並べかえる行がありません。';
+  const count = lastRow - 1;
+  const range = sheet.getRange(2, 1, count, NUM_COLS);
+  const values = range.getValues();
+  const displays = range.getDisplayValues(); // 時刻は表示どおりの文字（例：19:00）で読む
+  const defaultTime = getSetting_('時刻が空のときの時刻') || DEFAULT_TIME;
+
+  // 1 行ずつ「グループ」と「予約日時」を調べる
+  // グループ：0＝見本、1＝予約日時が読める行、2＝予約日が空・読めない行、3＝まったく空の行
+  const items = values.map(function (row, i) {
+    const status = String(displays[i][COL.STATUS - 1]).trim();
+    if (status.indexOf('見本') === 0) return { index: i, group: 0, time: 0 };
+    const isEmptyRow = displays[i].every(function (v) { return String(v).trim() === ''; });
+    if (isEmptyRow) return { index: i, group: 3, time: 0 };
+    const when = scheduledDate_(row[COL.DATE - 1], displays[i][COL.TIME - 1], defaultTime);
+    if (when instanceof Date) return { index: i, group: 1, time: when.getTime() };
+    return { index: i, group: 2, time: 0 };
+  });
+  items.sort(function (a, b) {
+    return (a.group - b.group) || (a.time - b.time) || (a.index - b.index);
+  });
+
+  const alreadySorted = items.every(function (item, position) { return item.index === position; });
+  if (alreadySorted) return 'もう予約日の順に並んでいます。';
+
+  // 並べたい順番の番号を、いちばん右の列のさらに右（作業用の列）に一時的に書いて、
+  // その番号でシートの並べかえ機能を使う（リンクやプルダウンも行といっしょに動く）
+  const keyColumn = Math.max(sheet.getLastColumn(), NUM_COLS) + 1;
+  let added = false;
+  if (sheet.getMaxColumns() < keyColumn) {
+    sheet.insertColumnAfter(sheet.getMaxColumns());
+    added = true;
+  }
+  useKeyColumn(keyColumn, added);
+
+  const order = new Array(count);
+  items.forEach(function (item, position) { order[item.index] = [position + 1]; });
+  sheet.getRange(2, keyColumn, count, 1).setValues(order);
+  sheet.getRange(2, 1, count, keyColumn).sort({ column: keyColumn, ascending: true });
+  return '予約日の順（上が古い日）に並べかえました。';
 }
 
 // ===== 自動実行（トリガー）の設定 =====
