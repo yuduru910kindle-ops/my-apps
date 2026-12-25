@@ -33,7 +33,7 @@ const VERSION = '無料モニター版（14日間）2026-12-25'; // プログラ
 
 // ===== 無料期間 =====
 const TRIAL_DAYS = 14; // 使い始めた日を 1 日目として、何日目の終わりまで使えるか
-const TRIAL_END_MESSAGE = '無料期間が終わりました。動画版のご案内は公式LINEでお知らせします';
+const TRIAL_END_MESSAGE = '無料期間が終わりました';
 const TRIAL_NOTICE_CELL = 'K1'; // 「投稿予定」シートで、残り日数を表示するセル
 const TRIAL_START_KEY = 'TRIAL_START_'; // スクリプト プロパティの名前（後ろにスプシのIDが付く）
 
